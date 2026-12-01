@@ -1,4 +1,4 @@
-"""Run an example or project program with the local eBadge simulator.
+"""Run a program with terminal controls and the graphical eBadge display.
 
 Run from the repository root, for example:
 
@@ -104,7 +104,10 @@ def _child_environment(program):
 def main():
     """Resolve and run the selected program in a simulator process."""
     parser = argparse.ArgumentParser(
-        description="Run an example or project program in the terminal simulator."
+        description=(
+            "Run an example or project program with terminal controls and a "
+            "320 x 240 display window."
+        )
     )
     parser.add_argument(
         "program",

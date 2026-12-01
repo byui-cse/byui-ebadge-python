@@ -1,19 +1,66 @@
-"""Focused terminal simulator for buttons, display, LEDs, and buzzer."""
+"""Interactive eBadge simulator with terminal controls and a pixel display."""
 
 import atexit
+import base64
 import signal
+import struct
 import threading
 import time
+import zlib
 
+from backends.hardware import vga1_8x16
 from backends.test_backend import TestBackend
 from byui_ebadge import UnsupportedFeatureError
 
 
+_DISPLAY_WIDTH = 320
+_DISPLAY_HEIGHT = 240
+_DISPLAY_SCALE = 2
+
+
+def _png_image_data(pixels):
+    """Encode an RGB framebuffer as base64 PNG data for Tkinter."""
+    row_size = _DISPLAY_WIDTH * 3
+    raw_pixels = bytearray()
+    for row in range(_DISPLAY_HEIGHT):
+        row_start = row * row_size
+        raw_pixels.append(0)
+        raw_pixels.extend(pixels[row_start:row_start + row_size])
+
+    def chunk(name, data):
+        contents = name + data
+        checksum = zlib.crc32(contents) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + contents + struct.pack(">I", checksum)
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(
+            b"IHDR",
+            struct.pack(">2I5B", _DISPLAY_WIDTH, _DISPLAY_HEIGHT, 8, 2, 0, 0, 0),
+        )
+        + chunk(b"IDAT", zlib.compress(raw_pixels))
+        + chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png).decode("ascii")
+
+
 class SimulatorBackend(TestBackend):
-    """Interactive terminal model for the board controls and outputs."""
+    """Interactive model for eBadge controls, display, and outputs."""
 
     def __init__(self):
         super().__init__()
+        self._display_lock = threading.Lock()
+        self._display_frame = bytearray(_DISPLAY_WIDTH * _DISPLAY_HEIGHT * 3)
+        self._display_root = None
+        self._display_thread = None
+        self._display_started = threading.Event()
+        self._display_stopped = threading.Event()
+        self._display_close_requested = threading.Event()
+        self._display_error = None
+        self._display_canvas = None
+        self._display_image_item = None
+        self._display_photo = None
+        self._last_display_frame = None
         self._app = None
         self._app_thread = None
         self._app_started = threading.Event()
@@ -34,6 +81,7 @@ class SimulatorBackend(TestBackend):
                 "'python -m pip install textual' or run mode='test'."
             ) from error
 
+        self._start_display_window()
         backend = self
 
         class BadgeApp(App):
@@ -41,7 +89,7 @@ class SimulatorBackend(TestBackend):
 
             CSS = """
             Screen { align: center middle; }
-            #board { width: 94; height: 32; padding: 0 2; background: #07539b; border: round #56a3e8; }
+            #board { width: 86; height: 35; padding: 0 2; background: #07539b; border: round #56a3e8; }
             #controls { height: 22; align: center middle; }
             #left-controls { width: 29; height: 22; align: center middle; }
             #directions { height: 12; align: center middle; }
@@ -50,7 +98,7 @@ class SimulatorBackend(TestBackend):
             #action-a-row { height: 3; align: center middle; }
             #action-b-row { height: 3; align: left middle; }
             #brand { width: 8; height: 6; margin: 0 1; content-align: center middle; text-align: center; color: white; text-style: bold; }
-            #screen { width: 34; height: 13; padding: 1; margin: 3 1 0 1; border: heavy #d1d5db; background: black; color: white; overflow: hidden; }
+            #screen { width: 22; height: 8; margin: 3 1 0 1; border: heavy #d1d5db; background: #111827; color: white; content-align: center middle; text-align: center; }
             #joystick { width: 27; height: 11; align: center middle; }
             #action-area { width: 15; height: 22; align: right bottom; }
             .joystick-row { height: 3; align: center middle; }
@@ -64,6 +112,10 @@ class SimulatorBackend(TestBackend):
 
             TITLE = "BYU-I eBadge Simulator"
             BINDINGS = [("q", "quit", "Quit")]
+
+            def action_quit(self) -> None:
+                backend._display_close_requested.set()
+                self.exit()
 
             def compose(self) -> ComposeResult:
                 with Vertical(id="board"):
@@ -92,7 +144,7 @@ class SimulatorBackend(TestBackend):
                                 with Horizontal(classes="direction-row"):
                                     yield Button("Down", id="button-down", classes="pad-button")
                         yield Static("BYU\n────\nIDAHO", id="brand")
-                        yield Static(backend._screen_text(), id="screen")
+                        yield Static("320 x 240\nDisplay window", id="screen")
                         with Vertical(id="action-area"):
                             with Vertical(id="actions"):
                                 with Horizontal(id="action-a-row"):
@@ -140,9 +192,6 @@ class SimulatorBackend(TestBackend):
                 self.set_interval(0.1, self.refresh_board)
 
             def refresh_board(self) -> None:
-                screen = self.query_one("#screen", Static)
-                screen.styles.background = _color_style(backend.display_color)
-                screen.update(backend._screen_text())
                 self.query_one("#outputs", Static).update(backend._output_text())
 
         self._app = BadgeApp()
@@ -160,6 +209,89 @@ class SimulatorBackend(TestBackend):
             if app_error is not None:
                 raise RuntimeError("The terminal simulator could not start.") from app_error
             raise RuntimeError("The terminal simulator did not finish starting.")
+
+    def _start_display_window(self):
+        self._display_started.clear()
+        self._display_stopped.clear()
+        self._display_close_requested.clear()
+        self._display_error = None
+        self._last_display_frame = None
+        self._display_thread = threading.Thread(
+            target=self._run_display_window,
+            name="byui_ebadge-display-window",
+            daemon=True,
+        )
+        self._display_thread.start()
+        if not self._display_started.wait(timeout=5.0):
+            self._display_close_requested.set()
+            raise RuntimeError("The eBadge display window did not finish starting.")
+        if self._display_error is not None:
+            raise RuntimeError(
+                "The eBadge display window could not start. Ensure Tkinter is "
+                "available in this Python installation."
+            ) from self._display_error
+
+    def _run_display_window(self):
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+            root.title("BYU-I eBadge Display - 320 x 240")
+            root.resizable(False, False)
+            canvas = tk.Canvas(
+                root,
+                width=_DISPLAY_WIDTH * _DISPLAY_SCALE,
+                height=_DISPLAY_HEIGHT * _DISPLAY_SCALE,
+                background="black",
+                borderwidth=0,
+                highlightthickness=0,
+            )
+            canvas.pack()
+            self._display_root = root
+            self._display_canvas = canvas
+            self._display_image_item = canvas.create_image(0, 0, anchor="nw")
+            root.protocol("WM_DELETE_WINDOW", self._close_display_window)
+            self._display_started.set()
+            self._refresh_display_window()
+            root.mainloop()
+        except BaseException as error:
+            self._display_error = error
+            self._display_started.set()
+        finally:
+            self._display_root = None
+            self._display_canvas = None
+            self._display_image_item = None
+            self._display_photo = None
+            self._display_stopped.set()
+
+    def _close_display_window(self):
+        self._display_close_requested.set()
+        root = self._display_root
+        if root is not None:
+            root.destroy()
+
+    def _refresh_display_window(self):
+        root = self._display_root
+        canvas = self._display_canvas
+        if root is None or canvas is None:
+            return
+        if self._display_close_requested.is_set():
+            root.destroy()
+            return
+
+        with self._display_lock:
+            frame = bytes(self._display_frame)
+        if frame != self._last_display_frame:
+            import tkinter as tk
+
+            image = tk.PhotoImage(
+                data=_png_image_data(frame),
+                format="png",
+            ).zoom(_DISPLAY_SCALE, _DISPLAY_SCALE)
+            canvas.itemconfigure(self._display_image_item, image=image)
+            self._display_photo = image
+            self._last_display_frame = frame
+        root.after(33, self._refresh_display_window)
 
     def _run_app(self):
         """Run Textual in its UI thread without installing process signals.
@@ -211,50 +343,20 @@ class SimulatorBackend(TestBackend):
             app_thread.join(timeout=2.0)
         self._app = None
         self._app_thread = None
+        self._display_close_requested.set()
+        display_thread = self._display_thread
+        if (
+            display_thread is not None
+            and display_thread.is_alive()
+            and threading.current_thread() is not display_thread
+        ):
+            display_thread.join(timeout=2.0)
+        self._display_thread = None
         if self._atexit_registered:
             atexit.unregister(self.shutdown)
             self._atexit_registered = False
         super().shutdown()
         self._tone_deadline = None
-
-    def _screen_text(self):
-        from rich.text import Text
-
-        screen = Text()
-        if self.display_operations:
-            for operation in self.display_operations[-5:]:
-                if operation[0] == "clear":
-                    screen.append(
-                        "[clear {}]\n".format(operation[1]),
-                        style=_color_style(operation[1]),
-                    )
-                elif operation[0] == "text":
-                    _kind, text, x, y, color = operation
-                    screen.append(
-                        "{:>3},{:<3} {}\n".format(x, y, text),
-                        style=_color_style(color),
-                    )
-                elif operation[0] == "pixel":
-                    _kind, x, y, color = operation
-                    screen.append(
-                        "pixel {},{}\n".format(x, y), style=_color_style(color)
-                    )
-                elif operation[0] == "line":
-                    _kind, x1, y1, x2, y2, color = operation
-                    screen.append(
-                        "line {},{} to {},{}\n".format(x1, y1, x2, y2),
-                        style=_color_style(color),
-                    )
-                elif operation[0] == "rectangle":
-                    _kind, x, y, width, height, color, filled = operation
-                    shape = "filled rectangle" if filled else "rectangle"
-                    screen.append(
-                        "{} {},{} {}x{}\n".format(shape, x, y, width, height),
-                        style=_color_style(color),
-                    )
-                elif operation[0] == "image":
-                    screen.append("[image: {}]\n".format(operation[1]))
-        return screen
 
     def _output_text(self):
         from rich.text import Text
@@ -302,26 +404,143 @@ class SimulatorBackend(TestBackend):
     def display_clear(self, color):
         super().display_clear(color)
         self.display_operations = [("clear", color)]
+        pixel = bytes(_color_rgb(color))
+        with self._display_lock:
+            self._display_frame[:] = pixel * (_DISPLAY_WIDTH * _DISPLAY_HEIGHT)
 
     def display_text(self, text, x, y, color):
         super().display_text(text, x, y, color)
+        foreground = bytes(_color_rgb(color))
+        background = bytes((0, 0, 0))
+        with self._display_lock:
+            for character in str(text):
+                code = ord(character)
+                if (
+                    vga1_8x16.FIRST <= code < vga1_8x16.LAST
+                    and x + vga1_8x16.WIDTH <= _DISPLAY_WIDTH
+                    and y + vga1_8x16.HEIGHT <= _DISPLAY_HEIGHT
+                ):
+                    glyph_offset = (code - vga1_8x16.FIRST) * vga1_8x16.HEIGHT
+                    for glyph_y in range(vga1_8x16.HEIGHT):
+                        bits = vga1_8x16.FONT[glyph_offset + glyph_y]
+                        for glyph_x in range(vga1_8x16.WIDTH):
+                            pixel = (
+                                foreground
+                                if bits & (0x80 >> glyph_x)
+                                else background
+                            )
+                            self._set_pixel(x + glyph_x, y + glyph_y, pixel)
+                    x += vga1_8x16.WIDTH
         self._trim_display_history()
 
     def draw_pixel(self, x, y, color):
         super().draw_pixel(x, y, color)
+        with self._display_lock:
+            self._set_pixel(x, y, bytes(_color_rgb(color)))
         self._trim_display_history()
 
     def draw_line(self, x1, y1, x2, y2, color):
         super().draw_line(x1, y1, x2, y2, color)
+        steep = abs(y2 - y1) > abs(x2 - x1)
+        if steep:
+            x1, y1 = y1, x1
+            x2, y2 = y2, x2
+        if x1 > x2:
+            x1, x2 = x2, x1
+            y1, y2 = y2, y1
+        delta_x = x2 - x1
+        delta_y = abs(y2 - y1)
+        error = delta_x // 2
+        step_y = 1 if y1 < y2 else -1
+        rgb = bytes(_color_rgb(color))
+        with self._display_lock:
+            while x1 <= x2:
+                if steep:
+                    self._set_pixel(y1, x1, rgb)
+                else:
+                    self._set_pixel(x1, y1, rgb)
+                error -= delta_y
+                if error < 0:
+                    y1 += step_y
+                    error += delta_x
+                x1 += 1
         self._trim_display_history()
 
     def draw_rectangle(self, x, y, width, height, color, filled):
         super().draw_rectangle(x, y, width, height, color, filled)
+        if width > 0 and height > 0:
+            rgb = bytes(_color_rgb(color))
+            left = max(0, x)
+            top = max(0, y)
+            right = min(_DISPLAY_WIDTH, x + width)
+            bottom = min(_DISPLAY_HEIGHT, y + height)
+            with self._display_lock:
+                for row in range(top, bottom):
+                    if filled or row in (y, y + height - 1):
+                        start = (row * _DISPLAY_WIDTH + left) * 3
+                        end = (row * _DISPLAY_WIDTH + right) * 3
+                        self._display_frame[start:end] = rgb * (right - left)
+                    else:
+                        if 0 <= x < _DISPLAY_WIDTH:
+                            self._set_pixel(x, row, rgb)
+                        right_edge = x + width - 1
+                        if 0 <= right_edge < _DISPLAY_WIDTH:
+                            self._set_pixel(right_edge, row, rgb)
         self._trim_display_history()
 
     def display_image(self, path, x, y):
         super().display_image(path, x, y)
+        self._draw_bmp(path, x, y)
         self._trim_display_history()
+
+    def _set_pixel(self, x, y, rgb):
+        if 0 <= x < _DISPLAY_WIDTH and 0 <= y < _DISPLAY_HEIGHT:
+            offset = (y * _DISPLAY_WIDTH + x) * 3
+            self._display_frame[offset:offset + 3] = rgb
+
+    def _draw_bmp(self, path, x, y):
+        with open(path, "rb") as image_file:
+            header = image_file.read(54)
+            if len(header) < 54 or header[:2] != b"BM":
+                raise ValueError("image must be a BMP file")
+            pixel_offset = struct.unpack_from("<I", header, 10)[0]
+            width = struct.unpack_from("<i", header, 18)[0]
+            signed_height = struct.unpack_from("<i", header, 22)[0]
+            bits = struct.unpack_from("<H", header, 28)[0]
+            compression = struct.unpack_from("<I", header, 30)[0]
+            if width <= 0 or signed_height == 0 or bits != 24 or compression != 0:
+                raise ValueError("only uncompressed 24-bit BMP images are supported")
+
+            height = abs(signed_height)
+            scale = min(1.0, _DISPLAY_WIDTH / width, _DISPLAY_HEIGHT / height)
+            output_width = max(1, int(width * scale))
+            output_height = max(1, int(height * scale))
+            row_bytes = ((width * 3 + 3) // 4) * 4
+            with self._display_lock:
+                for output_y in range(output_height):
+                    target_y = y + output_y
+                    if not 0 <= target_y < _DISPLAY_HEIGHT:
+                        continue
+                    source_y = int(output_y / scale)
+                    bitmap_y = (
+                        source_y if signed_height < 0 else height - 1 - source_y
+                    )
+                    image_file.seek(pixel_offset + bitmap_y * row_bytes)
+                    row = image_file.read(row_bytes)
+                    if len(row) < row_bytes:
+                        raise ValueError(
+                            "BMP image ended before all pixel rows were read"
+                        )
+                    for output_x in range(output_width):
+                        target_x = x + output_x
+                        if not 0 <= target_x < _DISPLAY_WIDTH:
+                            continue
+                        source_x = int(output_x / scale)
+                        offset = source_x * 3
+                        blue, green, red = row[offset:offset + 3]
+                        self._set_pixel(
+                            target_x, target_y, bytes((red, green, blue))
+                        )
 
     def _trim_display_history(self):
         if len(self.display_operations) > 20:
@@ -403,21 +622,27 @@ class SimulatorBackend(TestBackend):
         )
 
 
-def _color_style(color):
+def _color_rgb(color):
     if isinstance(color, (tuple, list)):
-        red, green, blue = color
-        return "#%02x%02x%02x" % (red, green, blue)
+        return tuple(color)
     colors = {
-        "off": "#808080",
-        "black": "#000000",
-        "white": "#ffffff",
-        "red": "#ff0000",
-        "green": "#00ff00",
-        "blue": "#0000ff",
-        "yellow": "#ffff00",
-        "orange": "#ff8000",
-        "magenta": "#ff00ff",
-        "cyan": "#00ffff",
-        "purple": "#800080",
+        "off": (0, 0, 0),
+        "black": (0, 0, 0),
+        "white": (255, 255, 255),
+        "red": (255, 0, 0),
+        "green": (0, 255, 0),
+        "blue": (0, 0, 255),
+        "yellow": (255, 255, 0),
+        "orange": (255, 128, 0),
+        "magenta": (255, 0, 255),
+        "cyan": (0, 255, 255),
+        "purple": (128, 0, 128),
     }
-    return colors.get(color, "#ffffff")
+    return colors.get(color, (255, 255, 255))
+
+
+def _color_style(color):
+    if color == "off":
+        return "#808080"
+    red, green, blue = _color_rgb(color)
+    return "#%02x%02x%02x" % (red, green, blue)

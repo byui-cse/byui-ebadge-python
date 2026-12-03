@@ -111,9 +111,9 @@ and components; the back includes a printed quick reference for GPIOs and buses.
 | `examples/` | Ready-to-try programs demonstrating the public API. |
 | `projects/` | Workspace for programs you create, especially in your own fork. |
 | `simulator.py` | Runs an example or project program locally with the terminal simulator. |
-| `resize_image.py` | Host utility that prepares one image or a directory tree of 24-bit BMPs for the badge display. |
+| `resize_image.py` | Host utility that prepares images as raw RGB565 files for fast display writes. |
 | `assets/lego-python.png` | Source image used by the display example. |
-| `assets/lego-python_badge.bmp` | Prepared BMP image used by the display example. |
+| `assets/lego-python_badge.rgb565` | Prepared 320 × 240 RGB565 image used by the display example. |
 
 The current board target is V4.1.1. The hardware specification documents the
 board design, production netlist, and physical layout. Firmware-dependent behavior and ADC calibration are called out where
@@ -407,9 +407,10 @@ python -m pip install pillow
 python resize_image.py assets/lego-python.png
 ```
 
-This creates `assets/lego-python_badge.bmp`, an uncompressed 24-bit BMP resized to fit
-the 320 × 240 display while preserving the source aspect ratio. Small source
-images are not enlarged.
+This creates `assets/lego-python_badge.rgb565`, a headerless 320 × 240 RGB565
+file (153,600 bytes). The image is centered on black, keeps its aspect ratio,
+and is not enlarged when the source is smaller. The hardware backend streams
+the file to the display in 16-row chunks.
 
 To prepare a directory of photos for the board, convert the whole directory
 tree into a separate sibling folder, then deploy that folder:
@@ -419,8 +420,8 @@ python resize_image.py photos/
 python deploy.py --directory photos_badge/
 ```
 
-The converter writes BMP files under `photos_badge/`, preserving subfolders
-and using `_badge.bmp` filenames. `deploy.py --directory` copies the directory
+The converter writes raw RGB565 files under `photos_badge/`, preserving subfolders
+and using `_badge.rgb565` filenames. `deploy.py --directory` copies the directory
 tree to `/photos_badge/` on the badge.
 
 For a repeating slideshow, deploy the photo folder with the picture-frame
@@ -430,7 +431,7 @@ example and copy the example as the program:
 python deploy.py --install-library --directory photos_badge/ examples/06_picture_frame.py
 ```
 
-The frame cycles through BMP files directly inside `photos_badge/`, showing
+The frame cycles through RGB565 files directly inside `photos_badge/`, showing
 each for three seconds. Images in nested subfolders are deployed but are not
 included in this simple slideshow.
 
@@ -495,13 +496,13 @@ name. Press **Ctrl-C** to interrupt a running program; press **Ctrl-]** to
 leave the REPL. Programs that define a `main()` function can also be imported
 by module name and started with `module_name.main()`.
 
-Prepare the image first, then deploy example 04, the library, and the BMP in one
+Prepare the image first, then deploy example 04, the library, and the raw image in one
 command. By default, `deploy.py` saves the selected program as `/main.py`, so it
 runs automatically when the badge starts:
 
 ```sh
 python resize_image.py assets/lego-python.png
-python deploy.py --install-library --asset assets/lego-python_badge.bmp examples/04_display_logo.py
+python deploy.py --install-library --asset assets/lego-python_badge.rgb565 examples/04_display_logo.py
 ```
 
 Use `--asset FILE` to copy another resource to the badge's root directory;

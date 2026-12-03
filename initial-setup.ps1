@@ -16,7 +16,7 @@ $AssetsDir = Join-Path $RepoRoot "assets"
 $FirmwareName = "ESP32_GENERIC_S3-20260824-v1.29.0.bin"
 $FirmwareUrl = "https://micropython.org/resources/firmware/$FirmwareName"
 $FirmwarePath = Join-Path $AssetsDir $FirmwareName
-$LogoPath = Join-Path $AssetsDir "lego-python_badge.bmp"
+$LogoPath = Join-Path $AssetsDir "lego-python_badge.rgb565"
 $DeployScript = Join-Path $RepoRoot "deploy.py"
 $ExampleScript = Join-Path $RepoRoot "examples\04_display_logo.py"
 

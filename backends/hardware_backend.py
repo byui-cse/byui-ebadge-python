@@ -283,12 +283,33 @@ class HardwareBackend:
         draw(x, y, width, height, self._rgb565(color))
 
     def display_image(self, path, x, y):
-        """Draw an uncompressed 24-bit BMP, shrinking it to fit the display."""
+        """Draw raw RGB565 or uncompressed 24-bit BMP data in row chunks."""
+        if str(path).lower().endswith((".rgb565", ".raw", ".bin")):
+            with open(path, "rb") as image_file:
+                chunk_rows = 16
+                chunk_size = self._DISPLAY_WIDTH * chunk_rows * 2
+                buffer = bytearray(chunk_size)
+                for row in range(0, self._DISPLAY_HEIGHT, chunk_rows):
+                    rows = min(chunk_rows, self._DISPLAY_HEIGHT - row)
+                    count = rows * self._DISPLAY_WIDTH * 2
+                    read = image_file.readinto(memoryview(buffer)[:count])
+                    if read != count:
+                        raise ValueError("raw RGB565 image must be exactly 320 x 240 pixels")
+                    if self._display.needs_swap:
+                        for index in range(0, count, 2):
+                            buffer[index], buffer[index + 1] = buffer[index + 1], buffer[index]
+                    self._display.blit_buffer(
+                        memoryview(buffer)[:count], x, y + row, self._DISPLAY_WIDTH, rows
+                    )
+                if image_file.read(1):
+                    raise ValueError("raw RGB565 image must be exactly 320 x 240 pixels")
+            return
+
         with open(path, "rb") as image_file:
             header = image_file.read(54)
             if len(header) < 54 or header[:2] != b"BM":
                 raise ValueError("image must be a BMP file")
-            pixel_offset = int.from_bytes(header[10:14], "little")
+            pixel_offset_file = int.from_bytes(header[10:14], "little")
             width = self._read_signed_int32_le(header[18:22])
             signed_height = self._read_signed_int32_le(header[22:26])
             bits = int.from_bytes(header[28:30], "little")
@@ -307,28 +328,34 @@ class HardwareBackend:
             output_height = max(1, int(height * scale))
             row_bytes = ((width * 3 + 3) // 4) * 4
 
-            for output_y in range(output_height):
-                source_y = int(output_y / scale)
-                bitmap_y = source_y if top_down else height - 1 - source_y
-                image_file.seek(pixel_offset + bitmap_y * row_bytes)
-                row = image_file.read(row_bytes)
-                if len(row) < row_bytes:
-                    raise ValueError("BMP image ended before all pixel rows were read")
-                pixels = bytearray(output_width * 2)
-                for output_x in range(output_width):
-                    source_x = int(output_x / scale)
-                    offset = source_x * 3
-                    blue, green, red = row[offset], row[offset + 1], row[offset + 2]
-                    color = self._rgb565((red, green, blue))
-                    byte_index = output_x * 2
-                    if self._display.needs_swap:
-                        pixels[byte_index] = color & 0xFF
-                        pixels[byte_index + 1] = color >> 8
-                    else:
-                        pixels[byte_index] = color >> 8
-                        pixels[byte_index + 1] = color & 0xFF
+            chunk_rows = 16
+            pixels = bytearray(output_width * chunk_rows * 2)
+            for chunk_y in range(0, output_height, chunk_rows):
+                rows = min(chunk_rows, output_height - chunk_y)
+                for row_index in range(rows):
+                    output_y = chunk_y + row_index
+                    pixel_offset = row_index * output_width * 2
+                    source_y = int(output_y / scale)
+                    bitmap_y = source_y if top_down else height - 1 - source_y
+                    image_file.seek(pixel_offset_file + bitmap_y * row_bytes)
+                    row = image_file.read(row_bytes)
+                    if len(row) < row_bytes:
+                        raise ValueError("BMP image ended before all pixel rows were read")
+                    for output_x in range(output_width):
+                        source_x = int(output_x / scale)
+                        offset = source_x * 3
+                        blue, green, red = row[offset], row[offset + 1], row[offset + 2]
+                        color = self._rgb565((red, green, blue))
+                        byte_index = pixel_offset + output_x * 2
+                        if self._display.needs_swap:
+                            pixels[byte_index] = color & 0xFF
+                            pixels[byte_index + 1] = color >> 8
+                        else:
+                            pixels[byte_index] = color >> 8
+                            pixels[byte_index + 1] = color & 0xFF
                 self._display.blit_buffer(
-                    pixels, x, y + output_y, output_width, 1
+                    memoryview(pixels)[:rows * output_width * 2],
+                    x, y + chunk_y, output_width, rows
                 )
 
     @staticmethod

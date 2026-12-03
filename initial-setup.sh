@@ -7,7 +7,7 @@ ASSETS_DIR="$ROOT_DIR/assets"
 FIRMWARE_NAME="ESP32_GENERIC_S3-20260824-v1.29.0.bin"
 FIRMWARE_URL="https://micropython.org/resources/firmware/$FIRMWARE_NAME"
 FIRMWARE_PATH="$ASSETS_DIR/$FIRMWARE_NAME"
-IMAGE_PATH="$ASSETS_DIR/lego-python_badge.bmp"
+IMAGE_PATH="$ASSETS_DIR/lego-python_badge.rgb565"
 
 cd "$ROOT_DIR"
 mkdir -p "$ASSETS_DIR"

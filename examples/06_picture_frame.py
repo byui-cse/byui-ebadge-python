@@ -1,4 +1,4 @@
-"""Cycle through BMP photos stored in the badge's ``photos`` directory.
+"""Cycle through raw RGB565 photos stored in ``photos_badge``.
 
 Prepare photos with ``resize_image.py photos/`` and deploy the resulting
 ``photos_badge/`` directory to the badge before running this program.
@@ -14,11 +14,11 @@ DISPLAY_DURATION_MS = 3000
 
 
 def list_photos(directory):
-    """Return sorted BMP paths found directly inside ``directory``."""
+    """Return sorted RGB565 paths found directly inside ``directory``."""
     filenames = os.listdir(directory)
     photos = []
     for filename in filenames:
-        if filename.lower().endswith(".bmp"):
+        if filename.lower().endswith((".rgb565", ".raw", ".bin")):
             photos.append(directory + "/" + filename)
     photos.sort()
     return photos
@@ -31,7 +31,7 @@ def main():
         photos = list_photos(PHOTO_DIRECTORY)
         if not photos:
             raise ValueError(
-                "No BMP photos found in {}".format(PHOTO_DIRECTORY)
+                "No RGB565 photos found in {}".format(PHOTO_DIRECTORY)
             )
 
         while True:
